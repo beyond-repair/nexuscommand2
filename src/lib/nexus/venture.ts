@@ -225,7 +225,7 @@ export async function setStage(sql: Sql, input: { orgId: string; actorId: string
   if (stage === "operating" && current[0].stage !== "launch" && current[0].stage !== "operating") {
     throw new CompanyError("Operating stays closed until launch readiness is recorded.");
   }
-  await sql`update ventures set stage = ${stage} where id = ${current[0].id}`;
+  await sql`update ventures set stage = ${stage} where id = ${current[0].id} and organization_id = ${input.orgId}`;
   await audit(sql, input.orgId, input.actorId, "venture.stage", current[0].id, `Stage marked ${stage}. This is not a government status.`);
 }
 
@@ -353,7 +353,8 @@ export async function approveInstrument(sql: Sql, input: { orgId: string; actorI
     where id = ${input.instrumentId} and organization_id = ${input.orgId} and status = ${"draft"} limit 1`;
   if (!rows[0]) throw new CompanyError("That draft is not in this company.");
   if (rows[0].body.trim().length < 20) throw new CompanyError("Write the draft before you approve it. Approval is not a signature.");
-  await sql`update instruments set status = ${"owner_approved"} where id = ${rows[0].id}`;
+  await sql`update instruments set status = ${"owner_approved"}
+    where id = ${rows[0].id} and organization_id = ${input.orgId} and status = ${"draft"}`;
   await audit(sql, input.orgId, input.actorId, "instrument.approved", rows[0].id, "Owner approved a draft. It is not a signed agreement.");
 }
 
@@ -902,19 +903,24 @@ export async function activateProcedure(sql: Sql, input: { orgId: string; actorI
 
 export async function runProcedure(sql: Sql, input: { orgId: string; actorId: string; procedureId: string }): Promise<string> {
   refuseAgent(input.actorId, "run a procedure");
-  const rows = await sql<{ id: string; name: string; owner_label: string; trigger_text: string; inputs: string; actions: string; outputs: string; exceptions: string; verification: string; mission_id: string | null }>`
-    select id, name, owner_label, trigger_text, inputs, actions, outputs, exceptions, verification, mission_id
-    from procedures where id = ${input.procedureId} and organization_id = ${input.orgId} and status = ${"active"} limit 1`;
-  const row = rows[0];
-  if (!row) throw new CompanyError("That active procedure is not in this company.");
-  if (row.mission_id) throw new CompanyError("That procedure already opened a mission.");
-  const objective = `Procedure ${row.name}. Owner ${row.owner_label}. Trigger: ${row.trigger_text}. Inputs: ${row.inputs}. Actions: ${row.actions}. Outputs: ${row.outputs}. Exceptions: ${row.exceptions}. Check: ${row.verification}. Do not take a restricted action.`;
-  const missionId = nid("msn");
-  await sql`insert into missions (id, organization_id, title, objective, status, created_by)
-    values (${missionId}, ${input.orgId}, ${titleFrom(row.name)}, ${objective.slice(0, 2000)}, ${"PROPOSED"}, ${input.actorId})`;
-  await sql`update procedures set mission_id = ${missionId} where id = ${row.id} and mission_id is null`;
-  await audit(sql, input.orgId, input.actorId, "procedure.mission", missionId, "A proposed mission was opened from a procedure. It is not authorized to execute.");
-  return missionId;
+  if (!sql.transaction) throw new CompanyError("The books lock is unavailable. No mission was opened.");
+  return sql.transaction(async (tx) => {
+    const rows = await tx<{ id: string; name: string; owner_label: string; trigger_text: string; inputs: string; actions: string; outputs: string; exceptions: string; verification: string; mission_id: string | null }>`
+      select id, name, owner_label, trigger_text, inputs, actions, outputs, exceptions, verification, mission_id
+      from procedures where id = ${input.procedureId} and organization_id = ${input.orgId} and status = ${"active"} for update`;
+    const row = rows[0];
+    if (!row) throw new CompanyError("That active procedure is not in this company.");
+    if (row.mission_id) throw new CompanyError("That procedure already opened a mission.");
+    const objective = `Procedure ${row.name}. Owner ${row.owner_label}. Trigger: ${row.trigger_text}. Inputs: ${row.inputs}. Actions: ${row.actions}. Outputs: ${row.outputs}. Exceptions: ${row.exceptions}. Check: ${row.verification}. Do not take a restricted action.`;
+    const missionId = nid("msn");
+    await tx`insert into missions (id, organization_id, title, objective, status, created_by)
+      values (${missionId}, ${input.orgId}, ${titleFrom(row.name)}, ${objective.slice(0, 2000)}, ${"PROPOSED"}, ${input.actorId})`;
+    const linked = await tx<{ id: string }>`update procedures set mission_id = ${missionId}
+      where id = ${row.id} and organization_id = ${input.orgId} and mission_id is null returning id`;
+    if (!linked[0]) throw new CompanyError("That procedure already opened a mission.");
+    await audit(tx, input.orgId, input.actorId, "procedure.mission", missionId, "A proposed mission was opened from a procedure. It is not authorized to execute.");
+    return missionId;
+  });
 }
 
 export async function retireProcedure(sql: Sql, input: { orgId: string; actorId: string; procedureId: string }): Promise<void> {
