@@ -98,6 +98,8 @@ test("a business record coordinates the company and does not grant restricted au
   const missionId = await staffObligation(sql, { orgId, actorId: owner, obligationId: prepare.id });
   const mission = await db.query<{ status: string }>("select status from missions where id = $1", [missionId]);
   assert.equal(mission.rows[0]?.status, "PROPOSED");
+  await assert.rejects(staffObligation(sql, { orgId, actorId: owner, obligationId: prepare.id }), /already has a mission/);
+  assert.equal((await db.query<{ n: number }>("select count(*)::int as n from missions")).rows[0]?.n, (before.rows[0]?.n ?? 0) + 1);
 
   const quality = view.obligations.find((item) => item.domain === "quality");
   assert.ok(quality);

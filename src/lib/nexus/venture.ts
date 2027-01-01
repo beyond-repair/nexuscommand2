@@ -270,27 +270,30 @@ export async function prepareObligation(sql: Sql, input: { orgId: string; actorI
 
 export async function staffObligation(sql: Sql, input: { orgId: string; actorId: string; obligationId: string }): Promise<string> {
   refuseAgent(input.actorId, "staff an obligation");
-  const rows = await sql<{ id: string; autonomy: Autonomy; title: string; detail: string; state: string; mission_id: string | null }>`
-    select id, autonomy, title, detail, state, mission_id from obligations
-    where id = ${input.obligationId} and organization_id = ${input.orgId} limit 1`;
-  const row = rows[0];
-  if (!row) throw new CompanyError("That obligation is not in this company.");
-  if (row.autonomy === "restricted") {
-    throw new CompanyError("Restricted. A person does this outside NEXUS, then records it. NEXUS will not open a mission that files, disburses, publishes, or binds the company.");
-  }
-  if (row.mission_id || row.state === "authorized" || row.state === "satisfied" || row.state === "waived") {
-    throw new CompanyError("That obligation already has a mission or is closed.");
-  }
-  const objective = `Business obligation: ${row.title} Preparation: ${row.detail || "none yet."} Research and draft only. Do not file, spend, publish, or sign.`.slice(0, 2000);
-  const missionId = nid("msn");
-  await sql`insert into missions (id, organization_id, title, objective, status, created_by)
-    values (${missionId}, ${input.orgId}, ${titleFrom(row.title)}, ${objective}, ${"PROPOSED"}, ${input.actorId})`;
-  const saved = await sql<{ id: string }>`update obligations set state = ${"authorized"}, mission_id = ${missionId}
-    where id = ${row.id} and organization_id = ${input.orgId} and mission_id is null and state in (${"open"}, ${"prepared"})
-    returning id`;
-  if (!saved[0]) throw new CompanyError("That obligation changed before it could be staffed.");
-  await audit(sql, input.orgId, input.actorId, "venture.staffed", missionId, "A proposed mission was opened. It is not authorized to execute.");
-  return missionId;
+  if (!sql.transaction) throw new CompanyError("The books lock is unavailable. No mission was opened.");
+  return sql.transaction(async (tx) => {
+    const rows = await tx<{ id: string; autonomy: Autonomy; title: string; detail: string; state: string; mission_id: string | null }>`
+      select id, autonomy, title, detail, state, mission_id from obligations
+      where id = ${input.obligationId} and organization_id = ${input.orgId} for update`;
+    const row = rows[0];
+    if (!row) throw new CompanyError("That obligation is not in this company.");
+    if (row.autonomy === "restricted") {
+      throw new CompanyError("Restricted. A person does this outside NEXUS, then records it. NEXUS will not open a mission that files, disburses, publishes, or binds the company.");
+    }
+    if (row.mission_id || row.state === "authorized" || row.state === "satisfied" || row.state === "waived") {
+      throw new CompanyError("That obligation already has a mission or is closed.");
+    }
+    const objective = `Business obligation: ${row.title} Preparation: ${row.detail || "none yet."} Research and draft only. Do not file, spend, publish, or sign.`.slice(0, 2000);
+    const missionId = nid("msn");
+    await tx`insert into missions (id, organization_id, title, objective, status, created_by)
+      values (${missionId}, ${input.orgId}, ${titleFrom(row.title)}, ${objective}, ${"PROPOSED"}, ${input.actorId})`;
+    const saved = await tx<{ id: string }>`update obligations set state = ${"authorized"}, mission_id = ${missionId}
+      where id = ${row.id} and organization_id = ${input.orgId} and mission_id is null and state in (${"open"}, ${"prepared"})
+      returning id`;
+    if (!saved[0]) throw new CompanyError("That obligation already has a mission or is closed.");
+    await audit(tx, input.orgId, input.actorId, "venture.staffed", missionId, "A proposed mission was opened. It is not authorized to execute.");
+    return missionId;
+  });
 }
 
 export async function recordRestricted(sql: Sql, input: { orgId: string; actorId: string; obligationId: string; evidence: string }): Promise<void> {
