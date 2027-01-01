@@ -98,6 +98,8 @@ test("a business record coordinates the company and does not grant restricted au
   const missionId = await staffObligation(sql, { orgId, actorId: owner, obligationId: prepare.id });
   const mission = await db.query<{ status: string }>("select status from missions where id = $1", [missionId]);
   assert.equal(mission.rows[0]?.status, "PROPOSED");
+  await assert.rejects(staffObligation(sql, { orgId, actorId: owner, obligationId: prepare.id }), /already has a mission/);
+  assert.equal((await db.query<{ n: number }>("select count(*)::int as n from missions")).rows[0]?.n, (before.rows[0]?.n ?? 0) + 1);
 
   const quality = view.obligations.find((item) => item.domain === "quality");
   assert.ok(quality);
@@ -184,6 +186,8 @@ test("invoices, campaigns, and funding marks do not move the payment ledger", as
   await activateProcedure(sql, { orgId, actorId: owner, procedureId: procedure.id });
   const missionId = await runProcedure(sql, { orgId, actorId: owner, procedureId: procedure.id });
   assert.equal((await db.query<{ status: string }>("select status from missions where id = $1", [missionId])).rows[0]?.status, "PROPOSED");
+  await assert.rejects(runProcedure(sql, { orgId, actorId: owner, procedureId: procedure.id }), /already opened/);
+  assert.equal((await db.query<{ n: number }>("select count(*)::int as n from missions where organization_id = $1", [orgId])).rows[0]?.n, 1);
   await db.close();
 });
 
